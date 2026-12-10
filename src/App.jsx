@@ -167,16 +167,20 @@ const createMonthlyReview = () => ({
 });
 
 // --- Helpers ---
-const isFilled = (value) =>
-  value != null && String(value).trim() !== '' && !['-', '.', '-.'].includes(value);
-
-const toNumber = (value) => {
-  if (!isFilled(value)) return 0;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : 0;
+const isFilled = (value) => {
+  if (typeof value === 'number') return Number.isFinite(value);
+  return typeof value === 'string' &&
+    /^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(value) &&
+    Number.isFinite(Number(value));
 };
 
-const isNegative = (value) => isFilled(value) && toNumber(value) < 0;
+const toNumber = (value) => isFilled(value) ? Number(value) : 0;
+
+const MAX_FINANCIAL_AMOUNT = Number.MAX_SAFE_INTEGER / 100;
+
+const isInvalidAmount = (value) =>
+  value != null && value !== '' &&
+  (!isFilled(value) || Number(value) < 0 || Number(value) > MAX_FINANCIAL_AMOUNT);
 
 const roundMoney = (value) => Math.round(toNumber(value) * 100) / 100;
 
@@ -187,8 +191,17 @@ const parseDeadline = (value) =>
     ? Number(value)
     : null;
 
-const isQuickAggregate = (category) => category.source === 'quick-plan' ||
-  (category.source == null && category.name === 'Flexible Spending' && category.type === 'non-essential');
+const isInvalidDeadline = (savings) => {
+  const { timeframeChoice, timeframeMonths } = savings ?? {};
+  if (timeframeChoice === 'none') return false;
+  if (timeframeChoice === 'custom' || timeframeChoice === 'preset') {
+    return parseDeadline(timeframeMonths) === null;
+  }
+  return timeframeMonths != null && timeframeMonths !== '' && parseDeadline(timeframeMonths) === null;
+};
+
+// Older Quick Plan and custom categories shared the same record shape.
+const isQuickAggregate = (category) => category.source === 'quick-plan';
 
 const getPlannedCategories = (categories) => {
   const detailedTotal = sumBy(categories.filter((category) => !isQuickAggregate(category)), (category) => category.amount);
@@ -400,9 +413,9 @@ const normalizeLoadedState = (parsed) => {
       goalType: parsed?.savings?.goalType || 'emergency',
       // FEEDBACK #3: optional timeframe in months. null = no deadline.
       timeframeMonths:
-        parsed?.savings?.timeframeMonths === undefined
+        parsed?.savings?.timeframeChoice === 'none'
           ? null
-          : parsed?.savings?.timeframeMonths,
+          : parsed?.savings?.timeframeMonths ?? null,
       timeframeChoice: parsed?.savings?.timeframeChoice ??
         (parseDeadline(parsed?.savings?.timeframeMonths) && ![3, 6, 12].includes(parsed.savings.timeframeMonths) ? 'custom' : null),
     },
@@ -461,7 +474,11 @@ const calculateDebtPayoff = (balance, apr, monthlyPayment) => {
   const annualRate = toNumber(apr);
   const payment = toNumber(monthlyPayment);
 
-  if (principal <= 0 || payment < 0 || annualRate < 0 || !isFilled(monthlyPayment)) {
+  if (
+    principal <= 0 || isInvalidAmount(balance) ||
+    !isFilled(apr) || isInvalidAmount(apr) ||
+    !isFilled(monthlyPayment) || isInvalidAmount(monthlyPayment)
+  ) {
     return { valid: false, reason: 'missing_values' };
   }
 
@@ -560,9 +577,18 @@ const calculatePortfolioPayoff = (
   extraMonthly = 0,
   strategy = PAYOFF_STRATEGIES.avalanche
 ) => {
-  const cleanedDebts = debts
-    .filter((debt) => !isMortgageDebt(debt))
-    .map((debt) => ({
+  const unsecuredDebts = debts.filter((debt) => !isMortgageDebt(debt));
+  if (unsecuredDebts.some(({ balance, interest, minPayment }) =>
+    isInvalidAmount(balance) ||
+    (toNumber(balance) > 0 && (
+      !isFilled(interest) || isInvalidAmount(interest) ||
+      !isFilled(minPayment) || isInvalidAmount(minPayment)
+    ))
+  )) {
+    return { valid: false, reason: 'invalid_values' };
+  }
+
+  const cleanedDebts = unsecuredDebts.map((debt) => ({
       id: debt.id,
       name: debt.name || 'Debt',
       balance: roundMoney(debt.balance),
@@ -583,16 +609,6 @@ const calculatePortfolioPayoff = (
     };
   }
 
-  if (
-    cleanedDebts.some(
-      (debt) =>
-        debt.balance < 0 || debt.interest < 0 || debt.minPayment < 0
-    )
-  ) {
-    return { valid: false, reason: 'invalid_values' };
-  }
-
-  let debtsState = cleanedDebts.map((debt) => ({ ...debt }));
   let months = 0;
   let totalInterest = 0;
   let freedPaymentPool = 0;
@@ -601,23 +617,24 @@ const calculatePortfolioPayoff = (
   const monthlySnapshots = [];
   const maxMonths = 600;
 
-  while (debtsState.some((debt) => debt.balance > 0) && months < maxMonths) {
+  while (cleanedDebts.some((debt) => debt.balance > 0) && months < maxMonths) {
     months += 1;
 
-    for (const debt of debtsState) {
+    for (const debt of cleanedDebts) {
       if (debt.balance <= 0) continue;
 
       const interestForMonth = estimateMonthlyInterest(debt.balance, debt.interest);
-
-      if (extraMonthly <= 0 && freedPaymentPool <= 0 && debt.minPayment <= interestForMonth) {
-        return { valid: false, reason: 'payment_too_low' };
+      const accruedBalance = debt.balance + interestForMonth;
+      if (accruedBalance > MAX_FINANCIAL_AMOUNT) {
+        return { valid: false, reason: 'balance_out_of_range' };
       }
 
-      debt.balance = roundMoney(debt.balance + interestForMonth);
+      // A different debt can clear first and free its payment for this one.
+      debt.balance = roundMoney(accruedBalance);
       totalInterest += interestForMonth;
     }
 
-    const activeDebts = debtsState.filter((debt) => debt.balance > 0);
+    const activeDebts = cleanedDebts.filter((debt) => debt.balance > 0);
     const totalAvailableExtra = roundMoney(
       toNumber(extraMonthly) + freedPaymentPool
     );
@@ -630,7 +647,7 @@ const calculatePortfolioPayoff = (
     let remainingExtra = totalAvailableExtra;
 
     while (remainingExtra > 0) {
-      const sortedActive = sortDebtsByStrategy(debtsState, strategy);
+      const sortedActive = sortDebtsByStrategy(cleanedDebts, strategy);
       const targetDebt = sortedActive[0];
       if (!targetDebt) break;
 
@@ -639,7 +656,7 @@ const calculatePortfolioPayoff = (
       remainingExtra = roundMoney(remainingExtra - payment);
     }
 
-    for (const debt of debtsState) {
+    for (const debt of cleanedDebts) {
       if (debt.balance <= 0 && !payoffOrder.includes(debt.id)) {
         debt.balance = 0;
         payoffOrder.push(debt.id);
@@ -655,13 +672,13 @@ const calculatePortfolioPayoff = (
 
     monthlySnapshots.push({
       month: months,
-      totalBalance: roundMoney(sumBy(debtsState, (debt) => debt.balance)),
-      activeDebts: debtsState.filter((debt) => debt.balance > 0).length,
+      totalBalance: roundMoney(sumBy(cleanedDebts, (debt) => debt.balance)),
+      activeDebts: cleanedDebts.filter((debt) => debt.balance > 0).length,
       snowballPool: roundMoney(freedPaymentPool + toNumber(extraMonthly)),
     });
   }
 
-  if (debtsState.some((debt) => debt.balance > 0)) {
+  if (cleanedDebts.some((debt) => debt.balance > 0)) {
     return { valid: false, reason: 'too_long' };
   }
 
@@ -1015,7 +1032,7 @@ const calculateMonthlyPlan = (
 
   if (monthsSavedVsMinimums > 0) {
     actions.push(
-      `This plan could make you debt-free about ${monthsSavedVsMinimums} months sooner than minimum payments only.`
+      `This plan could make you debt-free about ${monthsSavedVsMinimums} months sooner than rolling over minimum payments without adding extra money.`
     );
   }
 
@@ -1188,7 +1205,7 @@ const buildResultActions = ({ totals, monthlyPlan, trimPlan, formatValue }) => {
   if (monthlyPlan.monthsSavedVsMinimums > 0) {
     actions.push({
       title: 'Speed up payoff',
-      detail: `This plan could shorten your total debt payoff by about ${monthlyPlan.monthsSavedVsMinimums} months versus minimum payments only.`,
+      detail: `This plan could shorten your total debt payoff by about ${monthlyPlan.monthsSavedVsMinimums} months versus rolling over minimum payments without adding extra money.`,
       tone: 'success',
     });
   }
@@ -1198,7 +1215,7 @@ const buildResultActions = ({ totals, monthlyPlan, trimPlan, formatValue }) => {
       title: 'Reduce interest',
       detail: `Following this plan could save about ${formatValue(
         monthlyPlan.interestSavedVsMinimums
-      )} in interest versus minimum payments only.`,
+      )} in interest versus rolling over minimum payments without adding extra money.`,
       tone: 'neutral',
     });
   }
@@ -1583,9 +1600,10 @@ const NumericInput = ({ whole = false, onChange, ...props }) => (
     {...props}
     type="text"
     inputMode={whole ? 'numeric' : 'decimal'}
+    aria-invalid={props['aria-invalid'] ?? (isInvalidAmount(props.value) || undefined)}
     onChange={(event) => {
       const value = event.target.value;
-      if (whole ? /^\d*$/.test(value) : /^-?\d*(?:\.\d*)?$/.test(value)) {
+      if (/^-?\d*(?:\.\d*)?$/.test(value)) {
         onChange(event);
       }
     }}
@@ -1851,26 +1869,28 @@ export default function App() {
 
   const hasInvalidBudgetCategories = state.budgetCategories.some(
     (category) =>
-      isNegative(category.amount) ||
+      isInvalidAmount(category.amount) ||
       !String(category.name || '').trim() ||
       !['essential', 'non-essential'].includes(category.type)
   );
 
   const hasInvalidDebts = state.debts.some(
     (debt) =>
-      isNegative(debt.balance) ||
-      isNegative(debt.interest) ||
-      isNegative(debt.minPayment)
+      isInvalidAmount(debt.balance) ||
+      isInvalidAmount(debt.interest) ||
+      isInvalidAmount(debt.minPayment)
   );
 
-  const hasInvalidBills = state.bills.some((bill) => isNegative(bill.amount));
+  const hasInvalidBills = state.bills.some((bill) => isInvalidAmount(bill.amount));
 
   const hasInvalidSavings =
-    isNegative(state.savings?.current) ||
-    isNegative(state.savings?.emergencyTarget);
+    isInvalidAmount(state.savings?.current) ||
+    isInvalidAmount(state.savings?.emergencyTarget);
 
-  const hasInvalidDeadline = Boolean(state.savings?.timeframeMonths) && !parseDeadline(state.savings.timeframeMonths);
-  const incomeMissing = step === 2 && !isFilled(state.income);
+  const hasInvalidDeadline = isInvalidDeadline(state.savings);
+  const hasInvalidLowestIncome = state.incomeType === 'variable' && isInvalidAmount(state.lowestIncome);
+  const hasValidIncome = toNumber(state.income) > 0 && !isInvalidAmount(state.income);
+  const incomeMissing = step === 2 && !hasValidIncome;
   const budgetMissing = step === 2 && !hasBudgetCategoryAmount;
   const hasDebtWithBalance = state.debts.some((debt) => toNumber(debt.balance) > 0);
   const debtMissingPaymentDetails = state.debts.some(
@@ -1882,16 +1902,17 @@ export default function App() {
   // Validation logic added
   const calculationValidation = useMemo(() => {
     const missing = [];
-    if (!isFilled(state.income) || toNumber(state.income) <= 0) {
+    if (!hasValidIncome) {
       missing.push('Monthly income');
     }
+    if (hasInvalidLowestIncome) missing.push('Valid lowest monthly income');
     if (hasInvalidDeadline) missing.push('Valid savings deadline');
     if (hasDebtWithBalance && debtMissingPaymentDetails) {
       missing.push('Debt payment details');
     }
 
     return {
-      isValid: missing.length === 0 && !hasInvalidDebts && !hasInvalidBills && !hasInvalidSavings,
+      isValid: missing.length === 0 && !hasInvalidBudgetCategories && !hasInvalidDebts && !hasInvalidBills && !hasInvalidSavings,
       missing,
       message:
         missing.length > 0
@@ -1899,7 +1920,9 @@ export default function App() {
           : '',
     };
   }, [
-    state.income,
+    hasValidIncome,
+    hasInvalidLowestIncome,
+    hasInvalidBudgetCategories,
     hasInvalidDeadline,
     hasDebtWithBalance,
     debtMissingPaymentDetails,
@@ -1915,9 +1938,9 @@ export default function App() {
     const hasMinPayment = isFilled(debt.minPayment);
 
     const hasInvalidValues =
-      isNegative(debt.balance) ||
-      isNegative(debt.interest) ||
-      isNegative(debt.minPayment);
+      isInvalidAmount(debt.balance) ||
+      isInvalidAmount(debt.interest) ||
+      isInvalidAmount(debt.minPayment);
 
     if (hasInvalidValues) {
       return {
@@ -1954,7 +1977,7 @@ export default function App() {
     const hasName = Boolean(bill.name && bill.name.trim());
     const hasAmount = isFilled(bill.amount);
 
-    if (isNegative(bill.amount)) {
+    if (isInvalidAmount(bill.amount)) {
       return {
         label: 'Invalid',
         text: 'text-red-600',
@@ -1987,9 +2010,11 @@ export default function App() {
 
   const stepValidation = useMemo(() => {
     if (step === 2) {
-      const incomeFilled = isFilled(state.income);
+      if (hasInvalidLowestIncome) {
+        return { canProceed: false, message: 'Enter a valid lowest monthly income or leave it blank.' };
+      }
 
-      if (!incomeFilled || !hasBudgetCategoryAmount) {
+      if (!hasValidIncome || !hasBudgetCategoryAmount) {
         return {
           canProceed: false,
           message:
@@ -2039,7 +2064,8 @@ export default function App() {
     };
   }, [
     step,
-    state.income,
+    hasValidIncome,
+    hasInvalidLowestIncome,
     hasBudgetCategoryAmount,
     hasInvalidBudgetCategories,
     hasInvalidDebts,
@@ -2320,10 +2346,11 @@ export default function App() {
       ? `Send extra monthly cash to ${nextFocusDebt.name}`
       : 'Build savings with your monthly surplus';
 
+  const canAddExpense = Boolean(expenseDraft.categoryId) &&
+    isFilled(expenseDraft.amount) && !isInvalidAmount(expenseDraft.amount);
+
   const addExpense = () => {
-    if (!expenseDraft.categoryId || !isFilled(expenseDraft.amount) || isNegative(expenseDraft.amount)) {
-      return;
-    }
+    if (!canAddExpense) return;
 
     const nextExpense = {
       ...expenseDraft,
@@ -2468,7 +2495,7 @@ export default function App() {
 
   const prevStep = () => setStep((current) => Math.max(current - 1, 0));
   const quickBillHasRequiredData = state.bills.some(
-    (bill) => String(bill.name || '').trim() && isFilled(bill.amount) && !isNegative(bill.amount)
+    (bill) => String(bill.name || '').trim() && isFilled(bill.amount) && !isInvalidAmount(bill.amount)
   );
   const quickFlexibleCategory = state.budgetCategories.find(
     isQuickAggregate
@@ -2503,11 +2530,10 @@ export default function App() {
   };
 
   const canContinueQuickStep = () => {
-    if (quickStep === 1) return isFilled(state.income) && toNumber(state.income) > 0;
-    if (quickStep === 2) return quickBillHasRequiredData;
-    if (quickStep === 3) return quickFlexibleFilled && !isNegative(quickFlexibleCategory?.amount);
-    if (quickStep === 4)
-      return !hasInvalidSavings && (!state.savings?.timeframeMonths || Boolean(parseDeadline(state.savings.timeframeMonths)));
+    if (quickStep === 1) return hasValidIncome && !hasInvalidLowestIncome;
+    if (quickStep === 2) return quickBillHasRequiredData && !hasInvalidBills;
+    if (quickStep === 3) return quickFlexibleFilled && !hasInvalidBudgetCategories;
+    if (quickStep === 4) return calculationValidation.isValid;
     return true;
   };
 
@@ -3120,8 +3146,8 @@ export default function App() {
   );
 
   const BasicsView = () => {
-    const savingsCurrentInvalid = isNegative(state.savings?.current);
-    const savingsTargetInvalid = isNegative(state.savings?.emergencyTarget);
+    const savingsCurrentInvalid = isInvalidAmount(state.savings?.current);
+    const savingsTargetInvalid = isInvalidAmount(state.savings?.emergencyTarget);
 
     return (
       <div className="space-y-12 max-w-5xl mx-auto animate-in w-full">
@@ -3212,7 +3238,7 @@ export default function App() {
                       return {
                         ...prev,
                         incomePeriod: period.key,
-                        income: isFilled(prev.income) ? String(converted) : '',
+                        income: isFilled(prev.income) ? String(converted) : prev.income,
                       };
                     });
                   }}
@@ -3399,7 +3425,7 @@ export default function App() {
             <div className="space-y-4">
               {state.budgetCategories.map((category, index) => {
                 if (isQuickAggregate(category)) return null;
-                const amountInvalid = isNegative(category.amount);
+                const amountInvalid = isInvalidAmount(category.amount);
                 const nameInvalid = !String(category.name || '').trim();
                 const isOpen = expandedBudgetCategoryId === category.id;
                 const hasAmount = isFilled(category.amount);
@@ -3574,7 +3600,7 @@ export default function App() {
                             <div className="rounded-2xl border border-red-100 bg-red-50 px-4 py-3 text-xs font-bold text-red-600">
                               {nameInvalid
                                 ? 'Category name is required.'
-                                : 'Amount cannot be negative.'}
+                                : 'Enter a valid non-negative amount.'}
                             </div>
                           )}
                         </div>
@@ -3593,7 +3619,7 @@ export default function App() {
 
             {hasInvalidBudgetCategories && !budgetMissing && (
               <p className="text-xs text-red-500 font-bold mt-3">
-                Budget categories must have a name and cannot have negative amounts.
+                Budget categories need a name and valid non-negative amounts.
               </p>
             )}
           </section>
@@ -3686,7 +3712,7 @@ export default function App() {
 
               {savingsCurrentInvalid ? (
                 <p className="text-[10px] text-red-500 font-bold mt-2">
-                  Current savings cannot be negative.
+                  Enter a valid non-negative current savings.
                 </p>
               ) : (
                 <p className="text-[11px] text-slate-500 mt-2 leading-relaxed">
@@ -3733,7 +3759,7 @@ export default function App() {
 
               {savingsTargetInvalid ? (
                 <p className="text-[10px] text-red-500 font-bold mt-2">
-                  Savings target cannot be negative.
+                  Enter a valid non-negative savings target.
                 </p>
               ) : (
                 <>
@@ -3826,8 +3852,8 @@ export default function App() {
                   <NumericInput
                     whole
                     id="custom-savings-months"
-                    aria-invalid={state.savings.timeframeMonths !== '' && !parseDeadline(state.savings.timeframeMonths)}
-                    aria-describedby="custom-savings-months-hint"
+                    aria-invalid={hasInvalidDeadline}
+                    aria-describedby={hasInvalidDeadline ? 'custom-savings-months-hint' : undefined}
                     value={state.savings.timeframeMonths ?? ''}
                     onChange={(e) => {
                       const val = e.target.value;
@@ -3853,6 +3879,7 @@ export default function App() {
               if (state.savings?.timeframeChoice === 'custom' && !months) {
                 return <p id="custom-savings-months-hint" className="text-sm text-slate-500 mt-3">Enter a positive whole number of months.</p>;
               }
+              if (hasInvalidSavings) return null;
               if (target <= 0) {
                 return <p className="text-sm text-slate-500 mt-3">Set a positive savings target to track progress.</p>;
               }
@@ -4043,9 +4070,9 @@ export default function App() {
             const isOpen = expandedDebtId === debt.id;
             const status = getDebtStatus(debt);
 
-            const balanceInvalid = isNegative(debt.balance);
-            const interestInvalid = isNegative(debt.interest);
-            const minPaymentInvalid = isNegative(debt.minPayment);
+            const balanceInvalid = isInvalidAmount(debt.balance);
+            const interestInvalid = isInvalidAmount(debt.interest);
+            const minPaymentInvalid = isInvalidAmount(debt.minPayment);
 
             const minimumNeededToReduce = calculateMinimumPaymentToReduce(
               debt.balance,
@@ -4173,7 +4200,7 @@ export default function App() {
                         />
                         {balanceInvalid && (
                           <p className="text-[10px] text-red-500 font-bold">
-                            Balance cannot be negative.
+                            Enter a valid non-negative balance.
                           </p>
                         )}
                       </div>
@@ -4197,7 +4224,7 @@ export default function App() {
                         />
                         {interestInvalid ? (
                           <p className="text-[10px] text-red-500 font-bold">
-                            APR cannot be negative.
+                            Enter a valid non-negative apr.
                           </p>
                         ) : (
                           <p className="text-[10px] text-slate-400">
@@ -4224,7 +4251,7 @@ export default function App() {
                         />
                         {minPaymentInvalid && (
                           <p className="text-[10px] text-red-500 font-bold">
-                            Minimum payment cannot be negative.
+                            Enter a valid non-negative minimum payment.
                           </p>
                         )}
                       </div>
@@ -4389,7 +4416,7 @@ export default function App() {
           state.bills.map((bill) => {
             const isOpen = expandedBillId === bill.id;
             const status = getBillStatus(bill);
-            const amountInvalid = isNegative(bill.amount);
+            const amountInvalid = isInvalidAmount(bill.amount);
 
             return (
               <div
@@ -5137,7 +5164,8 @@ export default function App() {
 
                   <button
                     onClick={addExpense}
-                    className="px-4 py-3 rounded-xl bg-[#1B2B4B] text-white text-[11px] font-black uppercase tracking-wider hover:bg-slate-800 transition-colors"
+                    disabled={!canAddExpense}
+                    className="px-4 py-3 rounded-xl bg-[#1B2B4B] text-white text-[11px] font-black uppercase tracking-wider hover:bg-slate-800 transition-colors disabled:opacity-50"
                   >
                     Add
                   </button>
@@ -5909,7 +5937,7 @@ export default function App() {
                         ? monthlyPlan.debtTimeline.months === 0
                           ? 'No active debt'
                           : formatMonthsLabel(monthlyPlan.debtTimeline.months)
-                        : 'Needs clearer debt details'
+                        : 'No payoff date estimated at these payments'
                     }
                   />
 
@@ -6015,7 +6043,7 @@ export default function App() {
                     <p className="text-sm font-bold text-[#1EB1BB] mt-4">
                       This plan could save about{' '}
                       {formatValue(monthlyPlan.interestSavedVsMinimums)} in
-                      interest versus staying at minimum payments only.
+                      interest versus rolling over minimum payments without adding extra money.
                     </p>
                   )}
 
