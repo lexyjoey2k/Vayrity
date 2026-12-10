@@ -224,7 +224,7 @@ class Suite:
         self.full(saved)
         self.result()
         self.see("£617.50", "£332.50", "High APR")
-        self.pdf("£617.50", "£332.50", "Send extra monthly cash to High APR")
+        self.pdf("£617.50", "£332.50", "Put extra cash towards High APR this month")
         self.click("Back")
         self.click("Back")
         self.click("Snowball")
@@ -232,7 +232,7 @@ class Suite:
         self.click("Review Details")
         self.click("Generate My Plan")
         self.see("Snowball", "£617.50", "£332.50")
-        self.pdf("Snowball", "£617.50", "£332.50", "Send extra monthly cash to Small Balance")
+        self.pdf("Snowball", "£617.50", "£332.50", "Put extra cash towards Small Balance this month")
 
     def deficit(self):
         self.full(dict(income=1, budgetCategories=[category("Essentials", 1200)]))
@@ -288,13 +288,78 @@ class Suite:
                 self.pdf("High APR", "No payoff date estimated at these payments", absent=("first likely payoff",))
 
 
+    def acceptance_allocation(self):
+        saved = dict(
+            income=2150,
+            budgetCategories=[category("Everyday", 250)],
+            debts=[debt("Acceptance Card", 250, 12, 12)],
+            savings=dict(current=100, emergencyTarget=1300, goalType="holiday"),
+        )
+        self.full(saved)
+        self.result()
+        self.see("Available monthly surplus: £1,888", "Savings contribution this month",
+                 "Additional debt repayment this month", "Unallocated surplus",
+                 "£1,200", "£240.50", "£447.50", "in 1 month", "Holiday fund")
+        assert self.page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
+        self.pdf(
+            "Monthly position £1,888", "Savings contribution this month £1,200",
+            "Additional debt repayment this month £240.50", "Unallocated surplus £447.50",
+            "Debt-free estimate 1 month", "Holiday fund estimate 1 month",
+            "Put extra cash towards Acceptance Card this month",
+            absent=("£688", "automate savings"),
+        )
+        self.page.reload()
+        assert self.storage()["savings"]["current"] == 100
+        assert self.storage()["debts"][0]["balance"] == 250
+        self.click("Use full setup instead")
+        self.click("Continue")
+        self.fields().nth(2).fill("1300")
+        self.click("Continue")
+        self.page.get_by_role("button", name=re.compile("Acceptance Card.*Balance")).click()
+        self.fields().first.fill("0")
+        self.click("Continue")
+        self.click("Review Details")
+        self.click("Generate My Plan")
+        self.see("Available monthly surplus: £1,900", "Unallocated surplus", "Goal already funded")
+        assert "put extra cash towards acceptance card" not in self.text().casefold()
+        self.pdf(
+            "Monthly position £1,900", "Savings contribution this month £0",
+            "Additional debt repayment this month £0", "Unallocated surplus £1,900",
+            absent=("Put extra cash towards Acceptance Card", "Contribute to your savings goal"),
+        )
+
+    def contextual_guidance(self):
+        for apr, income_type, missing_apr, variable_tip in [
+            (None, "regular", False, False),
+            ("", "variable", True, True),
+            (0, "regular", False, False),
+        ]:
+            saved = self.base(
+                debts=[] if apr is None else [debt("Card", 250, apr, 12)],
+                incomeType=income_type,
+                savings=dict(emergencyTarget=500),
+            )
+            self.start(saved)
+            self.click("Start Quick Plan")
+            self.click("Continue")
+            self.click("Continue")
+            self.input("Flexible spending total").fill("600")
+            self.click("Continue")
+            self.click("Continue")
+            text = self.text().casefold()
+            assert ("add missing debt aprs" in text) == missing_apr
+            assert ("add your lowest monthly income" in text) == variable_tip
+            assert "complete any remaining bill details" not in text
+            assert "break flexible spending into categories" not in text
+
 def main():
     failures = []
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM", "/usr/bin/chromium"))
         for width in map(int, os.environ.get("VAYRITY_TEST_WIDTHS", "1280,390").split(",")):
             for name in sys.argv[1:] or ("quick", "savings", "deadline", "numeric", "tracking",
-                                          "strategy", "deficit", "variable", "legacy", "break_even", "portfolio"):
+                                          "strategy", "deficit", "variable", "legacy", "break_even", "portfolio",
+                                          "acceptance_allocation", "contextual_guidance"):
                 context = browser.new_context(viewport={"width": width, "height": 900}, service_workers="block")
                 try:
                     getattr(Suite(context), name)()

@@ -203,12 +203,32 @@ const isInvalidDeadline = (savings) => {
 // Older Quick Plan and custom categories shared the same record shape.
 const isQuickAggregate = (category) => category.source === 'quick-plan';
 
+const getQuickPlanGuidance = (state) => {
+  const guidance = [];
+  const activeDebts = state.debts.filter((debt) => toNumber(debt.balance) > 0);
+  if (activeDebts.some((debt) => !isFilled(debt.interest))) guidance.push('Add missing debt APRs');
+  if (activeDebts.some((debt) => !isFilled(debt.minPayment))) guidance.push('Add missing minimum payments');
+  const hasUncategorisedSpending = getPlannedCategories(state.budgetCategories)
+    .some((category) => isQuickAggregate(category) && toNumber(category.amount) > 0);
+  if (hasUncategorisedSpending) guidance.push('Break flexible spending into categories');
+  if (state.bills.some((bill) => !String(bill.name || '').trim() || !isFilled(bill.amount))) {
+    guidance.push('Complete any remaining bill details');
+  }
+  if (state.incomeType === 'variable' && toNumber(state.lowestIncome) <= 0) {
+    guidance.push('Add your lowest monthly income');
+  }
+  return guidance;
+};
+
 const getPlannedCategories = (categories) => {
   const detailedTotal = sumBy(categories.filter((category) => !isQuickAggregate(category)), (category) => category.amount);
   return categories.map((category) => isQuickAggregate(category)
     ? { ...category, type: 'unclassified', amount: Math.max(0, roundMoney(toNumber(category.amount) - detailedTotal)) }
     : category);
 };
+
+const budgetedDebtMinimum = (debt) =>
+  isFilled(debt.balance) && toNumber(debt.balance) === 0 ? 0 : roundMoney(debt.minPayment);
 
 const estimateMonthlyInterest = (balance, apr) => roundMoney(toNumber(balance) * toNumber(apr) / 1200);
 
@@ -316,7 +336,7 @@ const getRecommendedEmergencyTarget = (state) => {
     ),
     (category) => category.amount
   );
-  const minimumDebtTotal = sumBy(state.debts || [], (debt) => debt.minPayment);
+  const minimumDebtTotal = sumBy(state.debts || [], budgetedDebtMinimum);
 
   const baseMonthlyEssentials =
     billsTotal + essentialBudgetTotal + minimumDebtTotal;
@@ -620,8 +640,8 @@ const calculatePortfolioPayoff = (
   while (cleanedDebts.some((debt) => debt.balance > 0) && months < maxMonths) {
     months += 1;
 
-    for (const debt of cleanedDebts) {
-      if (debt.balance <= 0) continue;
+    const activeDebts = sortDebtsByStrategy(cleanedDebts, strategy);
+    for (const debt of activeDebts) {
 
       const interestForMonth = estimateMonthlyInterest(debt.balance, debt.interest);
       const accruedBalance = debt.balance + interestForMonth;
@@ -634,7 +654,6 @@ const calculatePortfolioPayoff = (
       totalInterest += interestForMonth;
     }
 
-    const activeDebts = cleanedDebts.filter((debt) => debt.balance > 0);
     const totalAvailableExtra = roundMoney(
       toNumber(extraMonthly) + freedPaymentPool
     );
@@ -645,14 +664,9 @@ const calculatePortfolioPayoff = (
     }
 
     let remainingExtra = totalAvailableExtra;
-
-    while (remainingExtra > 0) {
-      const sortedActive = sortDebtsByStrategy(cleanedDebts, strategy);
-      const targetDebt = sortedActive[0];
-      if (!targetDebt) break;
-
-      const payment = Math.min(remainingExtra, targetDebt.balance);
-      targetDebt.balance = roundMoney(targetDebt.balance - payment);
+    for (const debt of activeDebts) {
+      const payment = Math.min(remainingExtra, debt.balance);
+      debt.balance = roundMoney(debt.balance - payment);
       remainingExtra = roundMoney(remainingExtra - payment);
     }
 
@@ -708,7 +722,7 @@ const calculateSavingsDebtBlend = (state, totals) => {
   const emergencyTarget = Math.max(0, roundMoney(userEmergencyTarget));
   const effectiveEmergencyTarget = emergencyTarget;
 
-  const emergencyGap = Math.max(0, effectiveEmergencyTarget - currentSavings);
+  const emergencyGap = Math.max(0, roundMoney(effectiveEmergencyTarget - currentSavings));
   const remaining = toNumber(totals.remaining);
   const validDebts = (state.debts || []).filter(
     (debt) => toNumber(debt.balance) > 0 && !isMortgageDebt(debt)
@@ -845,6 +859,7 @@ const calculateMonthlyPlan = (
       emergencyGap,
       savingsAllocation: 0,
       debtAllocation: 0,
+      unallocatedSurplus: 0,
       debtPlan: [],
       debtTimeline: null,
       debtTimelineWithoutExtra: hasDebt
@@ -869,61 +884,46 @@ const calculateMonthlyPlan = (
     };
   }
 
-  let savingsAllocation = 0;
-  let debtAllocation = 0;
+  const savingsWeight = currentSavings < DEFAULT_EMERGENCY_FUND_FLOOR
+    ? 0.65
+    : currentSavings < effectiveEmergencyTarget * 0.5 ? 0.45 : 0.25;
+  const savingsBudget = hasDebt ? roundMoney(Math.max(25, remaining * savingsWeight)) : remaining;
+  const savingsAllocation = Math.min(savingsBudget, emergencyGap, remaining);
 
-  if (!hasDebt) {
-    savingsAllocation = roundMoney(remaining);
-    debtAllocation = 0;
-  } else if (emergencyTarget <= 0) {
-    debtAllocation = remaining;
-  } else if (emergencyGap > 0) {
-    const bufferWeight =
-      currentSavings < DEFAULT_EMERGENCY_FUND_FLOOR
-        ? 0.65
-        : currentSavings < effectiveEmergencyTarget * 0.5
-        ? 0.45
-        : 0.25;
-
-    savingsAllocation = Math.min(
-      roundMoney(Math.max(25, remaining * bufferWeight)),
-      emergencyGap,
-      remaining
-    );
-
-    debtAllocation = Math.max(0, roundMoney(remaining - savingsAllocation));
-  } else {
-    savingsAllocation = roundMoney(
-      Math.min(Math.max(remaining * 0.15, 25), remaining * 0.3)
-    );
-    debtAllocation = Math.max(0, roundMoney(remaining - savingsAllocation));
-  }
-
-  const sortedDebts = sortDebtsByStrategy(validDebts, strategy);
-  const targetDebtId = sortedDebts[0]?.id;
+  const sortedDebts = sortDebtsByStrategy(
+    validDebts.map((debt) => ({ ...debt, balance: roundMoney(debt.balance) })),
+    strategy
+  );
+  const hasDebtDetails = sortedDebts.every(({ interest, minPayment }) =>
+    isFilled(interest) && !isInvalidAmount(interest) &&
+    isFilled(minPayment) && !isInvalidAmount(minPayment)
+  );
+  const debtBudget = roundMoney(remaining - savingsAllocation);
+  let availableForDebt = hasDebtDetails ? debtBudget : 0;
 
   const debtPlan = sortedDebts.map((debt) => {
-    const minPayment = toNumber(debt.minPayment);
-    const extraPayment = debt.id === targetDebtId ? roundMoney(debtAllocation) : 0;
-    const totalPlanned = roundMoney(minPayment + extraPayment);
-    const standalonePayoff = calculateDebtPayoff(
-      debt.balance,
-      debt.interest,
-      totalPlanned
-    );
+    const balance = roundMoney(debt.balance);
+    const minPayment = budgetedDebtMinimum(debt);
+    const estimatedSettlement = roundMoney(balance + estimateMonthlyInterest(balance, debt.interest));
+    const appliedMinimum = Math.min(minPayment, estimatedSettlement);
+    const extraPayment = Math.min(availableForDebt, roundMoney(estimatedSettlement - appliedMinimum));
+    availableForDebt = roundMoney(availableForDebt - extraPayment);
 
     return {
       id: debt.id,
       name: debt.name || 'Debt',
-      balance: toNumber(debt.balance),
+      balance,
       interest: toNumber(debt.interest),
       minPayment,
       extraPayment,
-      totalPlanned,
-      payoffEstimate: standalonePayoff,
-      isPriority: debt.id === targetDebtId,
+      totalPlanned: roundMoney(appliedMinimum + extraPayment),
+      isPriority: false,
     };
   });
+  const focusDebt = debtPlan.find((debt) => debt.extraPayment > 0) ?? debtPlan[0];
+  if (focusDebt) focusDebt.isPriority = true;
+  const debtAllocation = roundMoney(sumBy(debtPlan, (debt) => debt.extraPayment));
+  const unallocatedSurplus = roundMoney(debtBudget - debtAllocation);
 
   const debtTimeline = hasDebt
     ? calculatePortfolioPayoff(state.debts, debtAllocation, strategy)
@@ -985,38 +985,20 @@ const calculateMonthlyPlan = (
   });
 
   const firstPayoffMoment = debtTimeline?.payoffMoments?.[0] || null;
-  const focusDebt = debtPlan.find((debt) => debt.isPriority) || null;
-
-  const actionHeadline = !hasDebt
-    ? 'Turn your surplus into steady savings growth'
-    : emergencyGap > 0
-      ? 'Build your buffer while reducing debt'
-      : 'Keep saving while pushing harder on debt';
-
-  const explanation = !hasDebt
-    ? 'You do not have active debt, so your plan can focus on building savings deliberately each month instead of treating savings like leftover money.'
-    : emergencyGap > 0
-      ? 'This plan splits your spare cash between building a safety buffer and reducing debt. That lowers the risk of borrowing again while still moving you forward.'
-      : 'This plan keeps your savings habit going while sending most of your surplus toward faster debt payoff.';
-
+  const goalLabel = getSavingsGoalLabel(state.savings?.goalType);
+  const explanation = 'The amounts shown are for this month. After a payment or contribution is confirmed, update your recorded figures to plan for the next month.';
   const actions = [];
 
   if (savingsAllocation > 0) {
-    if (emergencyGap > 0) {
-      actions.push(
-        `Send ${formatMoney(savingsAllocation)} per month to savings until you reach about ${formatMoney(effectiveEmergencyTarget)}.`
-      );
-    } else {
-      actions.push(
-        `Keep adding ${formatMoney(savingsAllocation)} per month to savings so your buffer keeps growing.`
-      );
-    }
+    actions.push(`Set aside ${formatMoney(savingsAllocation)} for your ${goalLabel} this month.`);
   }
 
-  if (hasDebt && focusDebt && debtAllocation > 0) {
-    actions.push(
-      `Keep all minimum payments in place, then send the extra ${formatMoney(debtAllocation)} to ${focusDebt.name}.`
-    );
+  for (const debt of debtPlan.filter(({ extraPayment }) => extraPayment > 0)) {
+    actions.push(`After the budgeted minimum, put up to ${formatMoney(debt.extraPayment)} extra towards ${debt.name} this month. Confirm the settlement amount with your lender if you expect to clear it.`);
+  }
+
+  if (unallocatedSurplus > 0) {
+    actions.push(`${formatMoney(unallocatedSurplus)} is available to leave unallocated or review for other priorities.`);
   }
 
   if (firstPayoffMoment) {
@@ -1047,6 +1029,7 @@ const calculateMonthlyPlan = (
     emergencyGap,
     savingsAllocation,
     debtAllocation,
+    unallocatedSurplus,
     debtPlan,
     debtTimeline,
     debtTimelineWithoutExtra,
@@ -1054,7 +1037,6 @@ const calculateMonthlyPlan = (
     interestSavedVsMinimums,
     monthsSavedVsMinimums,
     savingsProjection,
-    actionHeadline,
     explanation,
     actions,
   };
@@ -1178,27 +1160,25 @@ const buildResultActions = ({ totals, monthlyPlan, trimPlan, formatValue }) => {
 
   if (monthlyPlan.savingsAllocation > 0) {
     actions.push({
-      title: 'Automate savings',
-      detail: `Move ${formatValue(
-        monthlyPlan.savingsAllocation
-      )} into savings each month to keep building your buffer.`,
+      title: 'Contribute to your savings goal',
+      detail: `Set aside ${formatValue(monthlyPlan.savingsAllocation)} this month towards your goal.`,
       tone: 'success',
     });
   }
 
-  if (monthlyPlan.debtAllocation > 0 && focusDebt) {
+  for (const debt of monthlyPlan.debtPlan.filter(({ extraPayment }) => extraPayment > 0)) {
     actions.push({
-      title: `Target ${focusDebt.name}`,
-      detail: `Keep all minimums going, then send the extra ${formatValue(
-        monthlyPlan.debtAllocation
-      )} here each month.`,
+      title: `Target ${debt.name}`,
+      detail: `Put up to ${formatValue(debt.extraPayment)} extra towards this debt this month, after the budgeted minimum. Check the lender’s settlement amount before clearing a debt.`,
       tone: 'success',
     });
-  } else if (!focusDebt && monthlyPlan.surplus > 0) {
+  }
+
+  if (monthlyPlan.unallocatedSurplus > 0) {
     actions.push({
-      title: 'Build savings faster',
-      detail: 'With no active debt to target, direct your monthly surplus into savings and cash buffer growth.',
-      tone: 'success',
+      title: 'Review unallocated surplus',
+      detail: `${formatValue(monthlyPlan.unallocatedSurplus)} remains available this month.`,
+      tone: 'neutral',
     });
   }
 
@@ -1473,12 +1453,22 @@ const PrintSummary = ({
             ) : (
               <>
                 <PrintSummaryRow
-                  label="Monthly to savings"
+                  label="Savings contribution this month"
                   value={formatValue(monthlyPlan.savingsAllocation)}
                 />
                 <PrintSummaryRow
-                  label="Monthly extra to debt"
+                  label="Additional debt repayment this month"
                   value={formatValue(monthlyPlan.debtAllocation)}
+                />
+                {monthlyPlan.debtPlan.filter(({ extraPayment }) => extraPayment > 0).map((debt) => (
+                  <PrintSummaryRow key={debt.id} label={`Extra towards ${debt.name}`} value={formatValue(debt.extraPayment)} />
+                ))}
+                {monthlyPlan.debtPlan.some((debt) => debt.minPayment > debt.totalPlanned) && (
+                  <p className="text-sm text-slate-600">The budget keeps the full minimum set aside until you confirm the settlement amount.</p>
+                )}
+                <PrintSummaryRow
+                  label="Unallocated surplus"
+                  value={formatValue(monthlyPlan.unallocatedSurplus)}
                 />
                 <PrintSummaryRow
                   label="Debt-free estimate"
@@ -2104,7 +2094,7 @@ export default function App() {
     // All downstream calculations use safeIncome (not raw income)
     const income = safeIncome;
 
-    const monthlyDebtRepayment = sumBy(state.debts, (debt) => debt.minPayment);
+    const monthlyDebtRepayment = sumBy(state.debts, budgetedDebtMinimum);
     const monthlyBills = sumBy(state.bills, (bill) => bill.amount);
     const budgetSpending = totalBudgetSpending;
     const totalOut = roundMoney(monthlyDebtRepayment + monthlyBills + budgetSpending);
@@ -2343,8 +2333,10 @@ export default function App() {
       : monthlyPlan.surplus === 0
       ? 'Keep your budget balanced'
       : nextFocusDebt && monthlyPlan.debtAllocation > 0
-      ? `Send extra monthly cash to ${nextFocusDebt.name}`
-      : 'Build savings with your monthly surplus';
+      ? `Put extra cash towards ${nextFocusDebt.name} this month`
+      : monthlyPlan.savingsAllocation > 0
+      ? `Contribute to your ${savingsGoalLabel} this month`
+      : 'Review your available surplus and existing priorities';
 
   const canAddExpense = Boolean(expenseDraft.categoryId) &&
     isFilled(expenseDraft.amount) && !isInvalidAmount(expenseDraft.amount);
@@ -2533,7 +2525,8 @@ export default function App() {
     if (quickStep === 1) return hasValidIncome && !hasInvalidLowestIncome;
     if (quickStep === 2) return quickBillHasRequiredData && !hasInvalidBills;
     if (quickStep === 3) return quickFlexibleFilled && !hasInvalidBudgetCategories;
-    if (quickStep === 4) return calculationValidation.isValid;
+    if (quickStep === 4) return !hasInvalidSavings && !hasInvalidDeadline &&
+      !hasInvalidDebts && !hasInvalidBills && !hasInvalidBudgetCategories;
     return true;
   };
 
@@ -2998,34 +2991,8 @@ export default function App() {
     </div>
   );
 
-  const quickConfidence = useMemo(() => {
-    let score = 0;
-    const debtAprCoverage =
-      state.debts.length === 0 ||
-      state.debts.every((debt) => !isFilled(debt.balance) || toNumber(debt.balance) <= 0 || toNumber(debt.interest) > 0);
-    if (debtAprCoverage) score += 1;
-
-    const detailedBills =
-      state.bills.length >= 2 && state.bills.every((bill) => String(bill.name || '').trim());
-    if (detailedBills) score += 1;
-
-    const flexibleCategorized =
-      state.budgetCategories.filter(
-        (category) =>
-          category.name !== 'Flexible Spending' &&
-          toNumber(category.amount) > 0 &&
-          category.type === 'non-essential'
-      ).length >= 2;
-    if (flexibleCategorized) score += 1;
-
-    const variableIncomeCovered =
-      state.incomeType !== 'variable' || toNumber(state.lowestIncome) > 0;
-    if (variableIncomeCovered) score += 1;
-
-    if (score <= 1) return 'Low';
-    if (score <= 3) return 'Medium';
-    return 'High';
-  }, [state]);
+  const quickGuidance = getQuickPlanGuidance(state);
+  const quickConfidence = quickGuidance.length >= 3 ? 'Low' : quickGuidance.length ? 'Medium' : 'High';
 
   const QuickPlanResultsView = () => (
     <div className="max-w-3xl mx-auto w-full space-y-6 min-w-0">
@@ -3045,14 +3012,35 @@ export default function App() {
             value: nextFocusDebt ? nextFocusDebt.name : 'No active debt',
           },
           {
-            label: 'Recommended monthly savings',
+            label: 'Savings contribution this month',
             value: formatValue(monthlyPlan.savingsAllocation),
+          },
+          {
+            label: 'Additional debt repayment this month',
+            value: formatValue(monthlyPlan.debtAllocation),
+          },
+          {
+            label: 'Unallocated surplus',
+            value: formatValue(monthlyPlan.unallocatedSurplus),
+          },
+          {
+            label: 'Estimated debt clearance',
+            value: !monthlyPlan.debtTimeline?.valid
+              ? 'No payoff date estimated'
+              : monthlyPlan.debtTimeline.months === 0 ? 'No active debt' : formatMonthsLabel(monthlyPlan.debtTimeline.months),
+          },
+          {
+            label: `Estimated completion for your ${savingsGoalLabel}`,
+            value: monthlyPlan.emergencyFundMonths === 0 ? 'Already funded'
+              : monthlyPlan.emergencyFundMonths ? formatMonthsLabel(monthlyPlan.emergencyFundMonths) : 'No completion date estimated',
           },
           {
             label: 'Your next best action',
             value:
               monthlyPlan.type === 'deficit'
                 ? deficitRecommendation
+                : debtMissingPaymentDetails
+                ? 'Complete your debt details in Full Setup for a repayment estimate.'
                 : printPrimaryAction,
           },
         ].map((item) => (
@@ -3083,10 +3071,7 @@ export default function App() {
       <div className="bg-white rounded-[2rem] p-6 border border-slate-100 shadow-sm space-y-3">
         <h3 className="text-lg font-black text-slate-800">Improve accuracy</h3>
         <ul className="text-sm text-slate-600 space-y-2 list-disc pl-5">
-          <li>Add debt APRs</li>
-          <li>Break flexible spending into categories</li>
-          <li>Add detailed bills</li>
-          <li>Add irregular-income months</li>
+          {quickGuidance.map((guidance) => <li key={guidance}>{guidance}</li>)}
         </ul>
         <button
           onClick={() => {
@@ -4062,7 +4047,7 @@ export default function App() {
             </div>
             <h4 className="text-xl font-black text-slate-800 mb-2">No debt? Great start.</h4>
             <p className="text-sm text-slate-500 max-w-xs mx-auto leading-relaxed">
-              If you have no debts, skip this step. Your surplus will go straight toward building savings. If you do have debts, use the presets above to add them.
+              If you have no debts, skip this step. If you do have debts, use the presets above to add them.
             </p>
           </div>
         ) : ((() => {
@@ -4560,10 +4545,10 @@ export default function App() {
     const savingsFeedback = (() => {
       if (monthlyPlan.effectiveEmergencyTarget <= 0) return 'Set a positive savings target to track progress.';
       if (monthlyPlan.type === 'deficit') {
-        return 'Stabilise your monthly budget first, then restart steady savings automation.';
+        return 'Stabilise your monthly budget first, then review what you can contribute to your goal.';
       }
       if (savingsProjection.monthsToGoal === 0) {
-        return 'You have already funded this savings goal. Keep contributing to stay resilient.';
+        return 'Your recorded savings already cover this goal.';
       }
       // Deadline case
       if (savingsProjection.timeframeMonths && savingsProjection.requiredMonthlySavings != null) {
@@ -4579,7 +4564,7 @@ export default function App() {
       }
       // Case A: no deadline — show months to goal
       if (savingsProjection.monthsToGoal) {
-        return `You'll reach your goal in ${formatMonthsLabel(savingsProjection.monthsToGoal)} (saving ${formatValue(savingsProjection.monthlyContribution)}/month).`;
+        return `Estimated completion in ${formatMonthsLabel(savingsProjection.monthsToGoal)} if you maintain the contribution until the goal is funded.`;
       }
       return 'Your target is set, but you need monthly surplus before the app can project a savings finish date.';
     })();
@@ -4661,15 +4646,13 @@ export default function App() {
       payoffStrategy === PAYOFF_STRATEGIES.avalanche
         ? 'Avalanche active'
         : 'Snowball active';
-    const debtBreakdownTarget =
-      (state.debts || []).find((debt) => toNumber(debt.balance) > 0 && toNumber(debt.minPayment) > 0) ||
-      null;
+    const debtBreakdownTarget = monthlyPlan.debtPlan.find((debt) => debt.isPriority);
     const firstPaymentEstimate = debtBreakdownTarget
       ? (() => {
           const balance = toNumber(debtBreakdownTarget.balance);
           const monthlyRate = toNumber(debtBreakdownTarget.interest) / 100 / 12;
           const interest = estimateMonthlyInterest(balance, debtBreakdownTarget.interest);
-          const payment = toNumber(debtBreakdownTarget.minPayment);
+          const payment = debtBreakdownTarget.totalPlanned;
           const principalPaid = roundMoney(Math.min(balance, Math.max(0, payment - interest)));
           const remainingBalance = roundMoney(Math.max(0, balance + interest - payment));
           return {
@@ -4722,7 +4705,7 @@ export default function App() {
                 ? deficitRecommendation
                 : monthlyPlan.debtTimeline?.valid && monthlyPlan.debtTimeline.months > 0
                   ? `Debt-free estimate with this plan: ${getMonthsFromNowLabel(monthlyPlan.debtTimeline.months)}`
-                  : 'Every extra payment builds your financial freedom.'}
+                  : 'Review the figures before making payments.'}
             </p>
           </div>
         </div>
@@ -4952,7 +4935,7 @@ export default function App() {
                       Monthly savings plan
                     </p>
                     <p className="text-lg font-black text-slate-800">
-                      {formatValue(savingsProjection.monthlyContribution)}/month
+                      {formatValue(savingsProjection.monthlyContribution)} this month
                     </p>
                   </div>
                 </div>
@@ -4972,7 +4955,7 @@ export default function App() {
                 </div>
 
                 {/* FEEDBACK #3: deadline-aware panel — required monthly savings + gap. */}
-                {savingsProjection.timeframeMonths ? (
+                {savingsProjection.timeframeMonths && savingsProjection.remainingToGoal > 0 ? (
                   <div
                     className={`mt-5 rounded-2xl border px-4 py-4 ${
                       savingsProjection.monthlyGap != null && savingsProjection.monthlyGap > 0
@@ -4991,8 +4974,8 @@ export default function App() {
                       per month.
                     </p>
                     <p className="text-xs text-slate-600 mt-2 leading-relaxed">
-                      This plan sets aside{' '}
-                      <strong>{formatValue(savingsProjection.monthlyContribution)}</strong> per month.
+                      This month’s contribution is{' '}
+                      <strong>{formatValue(savingsProjection.monthlyContribution)}</strong>.
                       {savingsProjection.monthlyGap != null && savingsProjection.monthlyGap > 0 ? (
                         <>
                           {' '}You're short by{' '}
@@ -5679,13 +5662,16 @@ export default function App() {
             <SectionIntro
               icon={<Target className="w-7 h-7" />}
               eyebrow="Your Monthly Plan"
-              title="Here’s how to use your surplus"
-              description={`You have ${formatValue(
-                monthlyPlan.surplus
-              )} available each month to split between savings and debt payoff.`}
+              title="This month’s allocation"
+              description={`Available monthly surplus: ${formatValue(monthlyPlan.surplus)}`}
               iconTone="success"
             />
 
+            <div className="mt-6 grid gap-4 sm:grid-cols-3">
+              <InsightCard eyebrow="Savings contribution this month" value={formatValue(monthlyPlan.savingsAllocation)} />
+              <InsightCard eyebrow="Additional debt repayment this month" value={formatValue(monthlyPlan.debtAllocation)} />
+              <InsightCard eyebrow="Unallocated surplus" value={formatValue(monthlyPlan.unallocatedSurplus)} />
+            </div>
             <div className="mt-6 bg-white border border-slate-100 rounded-[1.5rem] md:rounded-[2rem] p-5 md:p-8">
               <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-4 mb-6">
                 <div className="min-w-0">
@@ -5737,7 +5723,7 @@ export default function App() {
               {monthlyPlan.actions?.length > 0 && (
                 <div className="mt-6 bg-slate-50 border border-slate-100 rounded-2xl p-5">
                   <p className="text-[11px] font-black uppercase tracking-wider text-slate-400 mb-3">
-                    Automated plan logic
+                    Payment and savings guidance
                   </p>
                   <ul className="space-y-2 text-slate-700">
                     {monthlyPlan.actions.map((action, index) => (
@@ -5760,7 +5746,7 @@ export default function App() {
                       Pay Towards Your Debts
                     </p>
                     <p className="text-sm text-slate-500">
-                      Keep minimums covered and direct any extra payment using your chosen strategy.
+                      Estimated payments for this month. Confirm settlement amounts with your lender.
                     </p>
                   </div>
                 </div>
@@ -5793,7 +5779,7 @@ export default function App() {
 
                           <div className="text-right shrink-0">
                             <p className="text-sm text-slate-500">
-                              {formatValue(debt.minPayment)} minimum
+                              {formatValue(debt.minPayment)} budgeted minimum
                             </p>
                             {debt.extraPayment > 0 && (
                               <p className="text-sm font-black text-[#1EB1BB] mt-1">
@@ -5801,16 +5787,13 @@ export default function App() {
                               </p>
                             )}
                             <p className="text-base font-black text-slate-800 mt-1">
-                              {formatValue(debt.totalPlanned)}/month
+                              {formatValue(debt.totalPlanned)} estimated total this month
                             </p>
                           </div>
                         </div>
-
-                        {debt.payoffEstimate.valid && (
+                        {debt.minPayment > debt.totalPlanned && (
                           <p className="text-xs text-slate-500 mt-3">
-                            At this payment, this debt alone would take about{' '}
-                            {formatMonthsLabel(debt.payoffEstimate.months)} to
-                            clear.
+                            The budget keeps your full minimum set aside until you confirm the settlement amount.
                           </p>
                         )}
                       </div>
@@ -5852,8 +5835,7 @@ export default function App() {
                 ) : (
                   <div className="bg-white rounded-2xl border border-slate-100 p-5">
                     <p className="text-slate-600">
-                      No debt added, so your available money can go fully into
-                      savings.
+                      There are no active debts eligible for extra repayments.
                     </p>
                   </div>
                 )}
@@ -5870,14 +5852,14 @@ export default function App() {
                       {getSavingsGoalHeading(state.savings?.goalType)}
                     </p>
                     <p className="text-sm text-slate-500">
-                      A stronger buffer helps you avoid borrowing again.
+                      The suggested contribution is capped at the remaining goal amount.
                     </p>
                   </div>
                 </div>
 
                 <div className="bg-white rounded-2xl border border-slate-100 p-5 min-w-0">
                   <p className="text-3xl font-black text-slate-800 break-words">
-                    {formatValue(monthlyPlan.savingsAllocation)}/month
+                    {formatValue(monthlyPlan.savingsAllocation)} this month
                   </p>
 
                   <p className="text-sm text-slate-500 mt-2 break-words">
@@ -5886,11 +5868,11 @@ export default function App() {
                   <p className="text-sm text-slate-500 break-words">
                     Current savings: {formatValue(monthlyPlan.currentSavings)}
                   </p>
-                  <p className="text-xs text-slate-400 mt-2 break-words">
-                    Your own target: {formatValue(monthlyPlan.emergencyTarget)} ·
-                    Recommended based on essentials:{' '}
-                    {formatValue(monthlyPlan.recommendedEmergencyTarget)}
-                  </p>
+                  {monthlyPlan.recommendedEmergencyTarget > 0 && (
+                    <p className="text-xs text-slate-400 mt-2 break-words">
+                      Emergency fund reference: {formatValue(monthlyPlan.recommendedEmergencyTarget)}
+                    </p>
+                  )}
 
                   <div className="mt-5">
                     <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-[11px] font-black uppercase tracking-wider text-slate-400 mb-2">
@@ -6418,9 +6400,7 @@ export default function App() {
 
                   <div className="bg-slate-50 rounded-2xl p-5 border border-slate-100 min-w-0">
                     <p className="text-slate-700 leading-relaxed">
-                      Best move: follow the plan consistently and protect the
-                      extra payment going to{' '}
-                      {nextFocusDebt?.name || 'your target debt'}.
+                      Review your plan after confirming actual payments and savings contributions.
                     </p>
                   </div>
 

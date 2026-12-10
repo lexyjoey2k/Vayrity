@@ -17,7 +17,7 @@ const vite = await createServer({
       return `${code}
         export { buildSavingsProjection, calculateDebtPayoff,
           calculateMinimumPaymentToReduce, calculateMonthlyPlan,
-          calculatePortfolioPayoff, calculateTrimSuggestions, getPlannedCategories,
+          calculatePortfolioPayoff, calculateTrimSuggestions, getPlannedCategories, getQuickPlanGuidance, budgetedDebtMinimum,
           isInvalidAmount, isInvalidDeadline, normalizeLoadedState };`;
     },
   }],
@@ -25,7 +25,7 @@ const vite = await createServer({
 const {
   buildSavingsProjection, calculateDebtPayoff, calculateMinimumPaymentToReduce,
   calculateMonthlyPlan, calculatePortfolioPayoff, calculateTrimSuggestions,
-  getPlannedCategories, isInvalidAmount, isInvalidDeadline, normalizeLoadedState,
+  getPlannedCategories, getQuickPlanGuidance, budgetedDebtMinimum, isInvalidAmount, isInvalidDeadline, normalizeLoadedState,
 } = await vite.ssrLoadModule('/src/App.jsx');
 
 const category = (id, name, amount, source) => ({
@@ -171,6 +171,113 @@ try {
 
     const invalid = calculatePortfolioPayoff([{ ...high, minPayment: '5.' }, low], 10);
     assert.deepEqual(invalid, { valid: false, reason: 'invalid_values' });
+  });
+  const acceptanceCard = { ...card, balance: 250, interest: 12, minPayment: 12 };
+  const acceptanceSavings = { current: 100, emergencyTarget: 1300 };
+  const allocations = ({ savingsAllocation, debtAllocation, unallocatedSurplus }) =>
+    [savingsAllocation, debtAllocation, unallocatedSurplus];
+  const planWithStrategy = (remaining, debts, strategy) =>
+    calculateMonthlyPlan({ savings: {}, debts, bills: [], budgetCategories: [] }, { remaining }, strategy);
+
+  await test('A: the £1,888 acceptance case reconciles exactly', () => {
+    const result = plan(1888, acceptanceSavings, [acceptanceCard]);
+    assert.deepEqual(allocations(result), [1200, 240.50, 447.50]);
+    assert.equal(result.debtPlan[0].totalPlanned, 252.50);
+    assert.equal(result.debtTimeline.months, 1);
+    assert.equal(result.debtTimeline.totalInterest, 2.50);
+    assert.equal(result.savingsProjection.monthsToGoal, 1);
+  });
+
+  await test('B: excess moves to the next debt under either strategy', () => {
+    const high = { id: 'high', balance: 150, interest: 24, minPayment: 10 };
+    const small = { id: 'small', balance: 80, interest: 12, minPayment: 10 };
+    const third = { id: 'third', balance: 300, interest: 6, minPayment: 10 };
+    for (const [strategy, expected] of [
+      ['avalanche', [['high', 143], ['small', 27], ['third', 0]]],
+      ['snowball', [['small', 70.80], ['high', 99.20], ['third', 0]]],
+    ]) {
+      const result = planWithStrategy(170, [third, small, high], strategy);
+      assert.deepEqual(result.debtPlan.map(({ id, extraPayment }) => [id, extraPayment]), expected);
+      assert.deepEqual(allocations(result), [0, 170, 0]);
+    }
+  });
+
+  await test('C: no active debt and a capped savings contribution', () => {
+    assert.deepEqual(allocations(plan(1500, acceptanceSavings, [])), [1200, 0, 300]);
+  });
+
+  await test('D: an achieved savings goal receives no allocation', () => {
+    assert.deepEqual(allocations(plan(400, { current: 1300, emergencyTarget: 1300 }, [acceptanceCard])),
+      [0, 240.50, 159.50]);
+  });
+
+  await test('E: completed goals leave the entire surplus unallocated', () => {
+    const cleared = { ...acceptanceCard, balance: 0 };
+    const result = plan(400, { current: 1300, emergencyTarget: 1300 }, [cleared]);
+    assert.deepEqual(allocations(result), [0, 0, 400]);
+    assert.deepEqual(result.debtPlan, []);
+    assert.equal(budgetedDebtMinimum(cleared), 0);
+    assert.deepEqual(allocations(plan(400, {}, [])), [0, 0, 400]);
+  });
+
+  await test('F: limited surplus preserves the existing savings weight', () => {
+    assert.deepEqual(allocations(plan(100, acceptanceSavings, [acceptanceCard])), [65, 35, 0]);
+  });
+
+  await test('G: zero and negative positions create no extra payments', () => {
+    for (const remaining of [0, -1199]) {
+      const result = plan(remaining, acceptanceSavings, [acceptanceCard]);
+      assert.deepEqual(allocations(result), [0, 0, 0]);
+      assert.equal(result.surplus, remaining);
+    }
+  });
+
+  await test('H: zero interest applies the recorded minimum before allocating extra', () => {
+    assert.deepEqual(allocations(plan(250, {}, [{ ...acceptanceCard, interest: 0 }])), [0, 238, 12]);
+  });
+
+  await test('I: minimum above settlement stays reserved and cannot produce negative extra', () => {
+    const debt = { ...acceptanceCard, minPayment: 300 };
+    const result = plan(300, {}, [debt]);
+    assert.deepEqual(allocations(result), [0, 0, 300]);
+    assert.equal(budgetedDebtMinimum(debt), 300);
+    assert.equal(result.debtPlan[0].totalPlanned, 252.50);
+    assert.equal(result.debtTimeline.months, 1);
+  });
+
+  await test('J: decimal targets, caps and remainder reconcile to cents', () => {
+    const debts = [
+      { ...acceptanceCard, balance: 100.17, interest: 12, minPayment: 10.04 },
+      { id: 'other', balance: 24.12, interest: 0, minPayment: 1.15 },
+    ];
+    const result = plan(130.29, { current: 20.01, emergencyTarget: 30.14 }, debts);
+    assert.deepEqual(result.debtPlan.map(({ extraPayment }) => extraPayment), [91.13, 22.97]);
+    assert.deepEqual(allocations(result), [10.13, 114.10, 6.06]);
+  });
+
+  await test('K: projections preserve recorded balances and savings', () => {
+    const state = { debts: [acceptanceCard], savings: acceptanceSavings, bills: [], budgetCategories: [] };
+    const original = structuredClone(state);
+    calculateMonthlyPlan(state, { remaining: 1888 });
+    assert.deepEqual(state, original);
+  });
+
+  await test('L: Quick Plan guidance reflects supplied details, including zero APR', () => {
+    const complete = { debts: [], incomeType: 'regular', bills: [{ name: 'Rent', amount: 900 }],
+      budgetCategories: [category('groceries', 'Groceries', 200)] };
+    assert.deepEqual(getQuickPlanGuidance(complete), []);
+    assert.deepEqual(getQuickPlanGuidance({ ...complete, debts: [{ ...acceptanceCard, interest: 0 }] }), []);
+    assert.deepEqual(getQuickPlanGuidance({ ...complete, incomeType: 'variable', lowestIncome: 1500 }), []);
+    const incomplete = { ...complete, incomeType: 'variable', debts: [{ ...acceptanceCard, interest: '' }],
+      bills: [...complete.bills, { name: 'Energy', amount: '' }],
+      budgetCategories: [category('quick', 'Flexible Spending', 600, 'quick-plan')] };
+    assert.deepEqual(getQuickPlanGuidance(incomplete), [
+      'Add missing debt APRs', 'Break flexible spending into categories',
+      'Complete any remaining bill details', 'Add your lowest monthly income',
+    ]);
+    const estimate = plan(200, {}, incomplete.debts);
+    assert.deepEqual(allocations(estimate), [0, 0, 200]);
+    assert.equal(estimate.debtTimeline.valid, false);
   });
 } finally {
   await vite.close();
